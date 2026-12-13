@@ -1,11 +1,18 @@
 #!/opt/local/bin/port-tclsh
-# port-why -- explain why `port upgrade outdated` would newly install a port.
+# port-why -- explain why `port upgrade outdated` or `port install foo` would
+# newly install a port.
 #
 #   port -q outdated | port-why [--deep|--shallow] [-v] TARGET
 #   port-why [--deep|--shallow] [-v] TARGET OUTDATED_LIST_FILE
+#   port-why [--deep|--shallow] [-v] --install PORT [--install PORT ...] TARGET
 #
 # The list can be `port outdated`, `port -q outdated` or `port echo outdated`
 # output, or bare names; only the first word of each line is used.
+#
+# With --install, the chains start at the ports you would `port install`
+# (not installed yet, or installed and then treated as upgrade would) instead
+# of at the outdated ports; no list is read. Use it for "I ran port install
+# foo and it wants bar: through which ports?".
 #
 # Mirrors macports::_plan_upgrade / _upgrade_dependencies in MacPorts base:
 #  - an installed port is opened with variants.conf merged with the variants
@@ -21,7 +28,7 @@
 #  - a depspec already satisfied (active port, or a path:/bin:/lib: file from
 #    another port or the OS) is not a new install and is not followed
 #
-# Phase 1 expands only outdated ports and ports that would be NEWLY installed:
+# Phase 1 expands only the starting ports (outdated, or --install) and ports that would be NEWLY installed:
 # about one Portfile evaluation per outdated port plus one per new port.
 # `port upgrade` also walks already-installed dependencies (an up-to-date port
 # whose Portfile gained a dep without a revbump pulls that dep in), so if
@@ -42,15 +49,19 @@
 package require macports
 
 proc usage {} {
-    return "usage: port -q outdated | port-why \[--deep|--shallow\] \[-v\] TARGET\n       port-why \[--deep|--shallow\] \[-v\] TARGET OUTDATED_LIST_FILE"
+    return "usage: port -q outdated | port-why \[--deep|--shallow\] \[-v\] TARGET\n       port-why \[--deep|--shallow\] \[-v\] TARGET OUTDATED_LIST_FILE\n       port-why \[--deep|--shallow\] \[-v\] --install PORT \[--install PORT ...\] TARGET"
 }
 
 set deep 0
 set shallow 0
 set verbose 0
 set pos {}
+set installs {}
+set want_install 0
 foreach a $argv {
+    if {$want_install} {lappend installs $a; set want_install 0; continue}
     switch -- $a {
+        --install {set want_install 1}
         --deep {set deep 1}
         --shallow {set shallow 1}
         -v - --verbose {set verbose 1}
@@ -58,26 +69,29 @@ foreach a $argv {
         default {lappend pos $a}
     }
 }
-if {[llength $pos] < 1 || [llength $pos] > 2 || ($deep && $shallow)} {puts stderr [usage]; exit 2}
+set install_mode [llength $installs]
+if {$want_install || [llength $pos] < 1 || [llength $pos] > 2 || ($deep && $shallow)
+    || ($install_mode && [llength $pos] != 1)} {puts stderr [usage]; exit 2}
 set target [lindex $pos 0]
 set chan stdin
-if {[llength $pos] == 2 && [catch {open [lindex $pos 1] r} chan]} {
+if {!$install_mode && [llength $pos] == 2 && [catch {open [lindex $pos 1] r} chan]} {
     puts stderr $chan; exit 2
 }
 # with no list file, the list comes from a pipe; a terminal would just wait for EOF
-if {[llength $pos] == 1 && ![catch {exec test -t 0 <@stdin}]} {
+if {!$install_mode && [llength $pos] == 1 && ![catch {exec test -t 0 <@stdin}]} {
     puts stderr "port-why: reading the outdated list from stdin, which is a terminal;\
                  pipe it in (port -q outdated | port-why $target) or pass a file"
     puts stderr [usage]; exit 2
 }
 
 set outdated {}
-while {[gets $chan line] >= 0} {
+while {!$install_mode && [gets $chan line] >= 0} {
     set line [string trim $line]
     if {[regexp {^(The following|No installed ports)} $line]} continue
     if {[regexp {^([A-Za-z0-9][-A-Za-z0-9_.+]*)(\s|$)} $line -> w]} {lappend outdated $w}
 }
-if {![llength $outdated]} {puts stderr "no outdated ports on input"; exit 2}
+if {!$install_mode && ![llength $outdated]} {puts stderr "no outdated ports on input"; exit 2}
+set start_noun [expr {$install_mode ? "requested ports" : "outdated ports"}]
 
 if {[catch {mportinit "" "" ""} err]} {puts stderr "mportinit failed: $err"; exit 2}
 proc finish {code} {catch mportshutdown; exit $code}
@@ -94,7 +108,7 @@ if {[catch {mportlookup $target} res] || [llength $res] < 2} {
 set target [lindex $res 0]
 set tl [string tolower $target]
 if {[registry::entry imaged $target] ne ""} {
-    puts stderr "$target is already installed, so upgrade won't newly install it (port dependents $target works for it)"
+    puts stderr "$target is already installed, so [expr {$install_mode ? {install} : {upgrade}}] won't newly install it (port dependents $target works for it)"
     finish 2
 }
 
@@ -339,6 +353,25 @@ proc drain_new {} {
 }
 
 # --- phase 1: outdated ports + everything they would newly install --------
+# --install: a port that isn't installed starts a chain as a new install
+# and is expanded like any other new port; an installed one is handled
+# below like an outdated root.
+set inst_new [dict create]
+foreach r $installs {
+    if {[catch {mportlookup $r} res] || [llength $res] < 2} {
+        puts stderr "$r: not found in the ports index"; finish 2
+    }
+    set r [lindex $res 0]
+    if {[reg_pick $r] ne ""} {lappend outdated $r; continue}
+    set rl [string tolower $r]
+    if {[dict exists $seen $rl]} continue
+    dict set seen $rl 1
+    dict set roots $rl 1
+    dict set name_of $rl $r
+    lappend newq $rl
+    dict set inst_new $rl 1
+    note $rl install
+}
 foreach r $outdated {
     set e [reg_pick $r]
     if {$e ne ""} {set r [$e name]}
@@ -353,6 +386,7 @@ set rootlist [dict keys $roots]
 for {set i 0} {$i < [llength $rootlist]} {incr i 16} {
     set batch {}
     foreach rl [lrange $rootlist $i [expr {$i + 15}]] {
+        if {[dict exists $inst_new $rl]} continue
         set e [reg_pick [dict get $name_of $rl]]
         if {$e eq ""} {puts stderr "warning: [dict get $name_of $rl] is not installed, skipped"; continue}
         set req [$e requested_variants]
@@ -402,8 +436,8 @@ proc render {l} {
 }
 
 if {!$found} {
-    puts "$target is not reached from these [dict size $roots] outdated ports ($phase_desc)."
-    puts "Other ways upgrade installs ports: rev-upgrade rebuilding a broken port after\
+    puts "$target is not reached from these [dict size $roots] $start_noun ($phase_desc)."
+    puts "Other ways MacPorts installs ports: rev-upgrade rebuilding a broken port after\
           the upgrade, variants given on the command line, or +universal propagation."
     if {$phase == 1} {puts "Rerun without --shallow to also search through installed dependencies."}
     puts $timing
@@ -445,7 +479,7 @@ set cap 40
 set names [lsort -dictionary [lmap c $culprits {lindex $c 1}]]
 set shown [join [lrange $names 0 [expr {$cap - 1}]] {, }]
 if {[llength $names] > $cap} {append shown ", and [expr {[llength $names] - $cap}] more"}
-puts "$target is pulled in by [llength $names] of [dict size $roots] outdated ports: $shown"
+puts "$target is pulled in by [llength $names] of [dict size $roots] $start_noun: $shown"
 puts ""
 set src 0
 foreach c [lrange $culprits 0 [expr {$cap - 1}]] {
@@ -458,7 +492,7 @@ foreach c [lrange $culprits 0 [expr {$cap - 1}]] {
     if {[string match "*from source*" $s]} {set src 1}
     puts "  $s"
 }
-if {[llength $culprits] > $cap} {puts "  ... [expr {[llength $culprits] - $cap}] more outdated ports not shown (one shortest chain is shown per port)"}
+if {[llength $culprits] > $cap} {puts "  ... [expr {[llength $culprits] - $cap}] more $start_noun not shown (one shortest chain is shown per port)"}
 puts ""
 if {$src} {
     puts "from source: build-time deps (fetch/extract/patch/build) count only because that port will"
